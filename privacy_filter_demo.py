@@ -99,7 +99,7 @@ REGEX_RULES = [
     ),
     (
         "private_person_context",
-        r"(?:제\s*이름은|이름은|저는|학생\s*이름은|이름:)\s*([가-힣]{2,4})",
+        r"(?:제\s*이름은|이름은|저는|학생\s*이름은|이름:)\s*([가-힣]{2,4}?)(?=(?:이고|이며|입니다|이에요|예요|[,\s.]|$))",
     ),
 ]
 
@@ -287,13 +287,47 @@ def detect_with_regex(text: str) -> List[Span]:
     return spans
 
 
-def merge_overlapping_spans(spans: List[Span]) -> List[Span]:
+def trim_span_boundaries(text: str, span: Span) -> Span | None:
+    """
+    모델이 span 앞뒤 공백을 같이 반환하는 경우 마스킹 범위를 텍스트에 맞게 정리.
+    """
+    start = span.start
+    end = span.end
+
+    while start < end and text[start].isspace():
+        start += 1
+    while end > start and text[end - 1].isspace():
+        end -= 1
+
+    if start >= end:
+        return None
+
+    if start == span.start and end == span.end:
+        return span
+
+    return Span(
+        start=start,
+        end=end,
+        label=span.label,
+        source=span.source,
+        score=span.score,
+    )
+
+
+def merge_overlapping_spans(spans: List[Span], text: str = "") -> List[Span]:
     """
     모델 탐지 결과와 정규표현식 탐지 결과가 겹칠 때 정리.
     더 긴 span을 우선하고, 길이가 비슷하면 model 탐지를 우선.
     """
     if not spans:
         return []
+
+    if text:
+        spans = [
+            trimmed
+            for span in spans
+            if (trimmed := trim_span_boundaries(text, span)) is not None
+        ]
 
     spans = sorted(
         spans,
@@ -312,6 +346,20 @@ def merge_overlapping_spans(spans: List[Span]) -> List[Span]:
             continue
 
         last = merged[-1]
+
+        if (
+            text
+            and span.label == last.label == "private_person"
+            and span.start == last.end
+        ):
+            merged[-1] = Span(
+                start=last.start,
+                end=span.end,
+                label=last.label,
+                source="model" if "model" in {last.source, span.source} else last.source,
+                score=max(last.score, span.score),
+            )
+            continue
 
         if span.start >= last.end:
             merged.append(span)
@@ -342,9 +390,21 @@ def redact_text(text: str, spans: List[Span]) -> str:
     return redacted
 
 
-def print_result(idx: int, text: str, spans: List[Span], redacted: str):
+def filter_text(classifier, text: str) -> tuple[List[Span], str]:
+    """
+    입력 텍스트에서 개인정보 후보를 탐지하고 마스킹 결과를 반환.
+    """
+    model_spans = detect_with_model(classifier, text)
+    regex_spans = detect_with_regex(text)
+    merged_spans = merge_overlapping_spans(model_spans + regex_spans, text)
+    redacted = redact_text(text, merged_spans)
+
+    return merged_spans, redacted
+
+
+def print_result(title: str, text: str, spans: List[Span], redacted: str):
     print("\n" + "=" * 90)
-    print(f"[SAMPLE {idx}] 원문")
+    print(f"[{title}] 원문")
     print(text)
 
     print("\n[탐지된 개인정보 후보]")
@@ -365,9 +425,7 @@ def print_result(idx: int, text: str, spans: List[Span], redacted: str):
     print(redacted)
 
 
-def run_demo():
-    classifier = load_privacy_filter()
-
+def run_demo(classifier):
     # 실제 개인정보 절대 사용 금지. 전부 가상 샘플.
     samples = [
         "제 이름은 김민준이고 서울특별시 동작구 상도로 12에 살고 있습니다. 전화번호는 010-1234-5678이고 이메일은 minjun@example.com입니다.",
@@ -377,14 +435,38 @@ def run_demo():
     ]
 
     for idx, text in enumerate(samples, start=1):
-        model_spans = detect_with_model(classifier, text)
-        regex_spans = detect_with_regex(text)
+        merged_spans, redacted = filter_text(classifier, text)
+        print_result(f"SAMPLE {idx}", text, merged_spans, redacted)
 
-        merged_spans = merge_overlapping_spans(model_spans + regex_spans)
-        redacted = redact_text(text, merged_spans)
 
-        print_result(idx, text, merged_spans, redacted)
+def run_interactive_filter(classifier):
+    print("\n" + "=" * 90)
+    print("[직접 입력 모드]")
+    print("필터링할 텍스트를 입력하세요.")
+    print("종료하려면 빈 줄, q, quit, exit 중 하나를 입력하세요.")
+
+    count = 1
+    while True:
+        try:
+            text = input("\n입력> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n[INFO] 직접 입력 모드를 종료합니다.")
+            break
+
+        if not text or text.lower() in {"q", "quit", "exit"}:
+            print("[INFO] 직접 입력 모드를 종료합니다.")
+            break
+
+        merged_spans, redacted = filter_text(classifier, text)
+        print_result(f"USER INPUT {count}", text, merged_spans, redacted)
+        count += 1
+
+
+def main():
+    classifier = load_privacy_filter()
+    run_demo(classifier)
+    run_interactive_filter(classifier)
 
 
 if __name__ == "__main__":
-    run_demo()
+    main()
